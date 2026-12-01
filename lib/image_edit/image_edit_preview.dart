@@ -176,7 +176,9 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     _syncListPageIndex();
   }
 
-  /// Fixed top badge follows whichever page sits under the list top (CamScanner).
+  /// Fixed top badge: which page owns the top of the list (CamScanner).
+  /// Short page 2/2: when page 1 is mostly scrolled away, select page 2 even
+  /// if it never reaches the absolute top anchor.
   void _syncListPageIndex() {
     if (!mounted || _isGridView) return;
     final count = context.read<CameraProvider>().imageList.length;
@@ -188,12 +190,17 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     if (viewportBox == null || !viewportBox.hasSize) return;
 
     final viewportTop = viewportBox.localToGlobal(Offset.zero).dy;
-    final viewportBottom = viewportTop + viewportBox.size.height;
+    final viewportH = viewportBox.size.height;
+    final viewportBottom = viewportTop + viewportH;
     final anchor = viewportTop + 15;
+    final pastThreshold = viewportTop + (viewportH * 0.28);
 
     int? covering;
-    int closest = _currentIndex.clamp(0, count - 1);
-    var closestDist = double.infinity;
+    int? topmostVisible;
+    var topmostTop = double.infinity;
+    final visible = <int>[];
+    final bottoms = <int, double>{};
+    final tops = <int, double>{};
 
     for (var i = 0; i < count && i < _pageItemKeys.length; i++) {
       final ctx = _pageItemKeys[i].currentContext;
@@ -203,17 +210,47 @@ class _EditImagePreviewState extends State<EditImagePreview> {
       final top = box.localToGlobal(Offset.zero).dy;
       final bottom = top + box.size.height;
       if (bottom <= viewportTop || top >= viewportBottom) continue;
+
+      visible.add(i);
+      tops[i] = top;
+      bottoms[i] = bottom;
+
       if (top <= anchor && bottom > anchor) {
         covering = i;
       }
-      final dist = (top - anchor).abs();
-      if (dist < closestDist) {
-        closestDist = dist;
-        closest = i;
+      // First page whose top is at/below the viewport top (stack head).
+      if (top >= viewportTop - 4 && top < topmostTop) {
+        topmostTop = top;
+        topmostVisible = i;
       }
     }
 
-    final next = covering ?? closest;
+    int next;
+    if (covering != null) {
+      next = covering;
+      // Short docs: page 0 still covers the tiny top anchor while page 1 is
+      // the main content — advance when page 0 is mostly gone.
+      if (covering < count - 1 &&
+          bottoms.containsKey(covering) &&
+          bottoms[covering]! <= pastThreshold &&
+          visible.contains(covering + 1)) {
+        next = covering + 1;
+      }
+    } else if (topmostVisible != null) {
+      next = topmostVisible;
+    } else if (visible.isNotEmpty) {
+      next = visible.last;
+    } else {
+      next = _currentIndex.clamp(0, count - 1);
+    }
+
+    // Scrolled far enough that only last page (+ Add) remains in upper area.
+    if (visible.isNotEmpty &&
+        visible.first == count - 1 &&
+        (tops[count - 1] ?? viewportBottom) < viewportTop + viewportH * 0.65) {
+      next = count - 1;
+    }
+
     if (next != _currentIndex) {
       setState(() => _currentIndex = next);
     }
@@ -750,9 +787,8 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     }
   }
 
-  /// CamScanner: scroll to end so the new page + Add button are on screen.
+  /// CamScanner: bring the new last page near the top (not into empty slack).
   Future<void> _scrollToShowNewPageAndAdd() async {
-    // Let setState + image layout run after returning from GMS scanner.
     await Future<void>.delayed(const Duration(milliseconds: 80));
     if (!mounted) return;
     await WidgetsBinding.instance.endOfFrame;
@@ -763,53 +799,41 @@ class _EditImagePreviewState extends State<EditImagePreview> {
         await Future<void>.delayed(const Duration(milliseconds: 50));
         continue;
       }
-
-      final position = _scrollController.position;
-      final max = position.maxScrollExtent;
-      // Jump first so builder/layout builds trailing items (Add + new pages).
-      if (max > 0) {
-        _scrollController.jumpTo(max);
-      }
       await WidgetsBinding.instance.endOfFrame;
-      if (!mounted || !_scrollController.hasClients) return;
 
-      final settledMax = _scrollController.position.maxScrollExtent;
-      if (settledMax <= 0) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        continue;
+      final count = context.read<CameraProvider>().imageList.length;
+      if (count <= 0) return;
+
+      // Pin last page near top — jumpTo(max) overshoots into bottom padding.
+      if (count <= _pageItemKeys.length) {
+        final lastCtx = _pageItemKeys[count - 1].currentContext;
+        if (lastCtx != null) {
+          await Scrollable.ensureVisible(
+            lastCtx,
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOut,
+            alignment: 0.0,
+          );
+          if (!mounted) return;
+          _syncListPageIndex();
+          return;
+        }
       }
 
-      if ((_scrollController.offset - settledMax).abs() > 2) {
-        await _scrollController.animateTo(
-          settledMax,
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOut,
-        );
-      }
-
-      // Image decode can grow extent — pull to end again once.
-      await Future<void>.delayed(const Duration(milliseconds: 280));
-      if (!mounted || !_scrollController.hasClients) return;
-      final finalMax = _scrollController.position.maxScrollExtent;
-      if ((finalMax - _scrollController.offset).abs() > 8) {
-        await _scrollController.animateTo(
-          finalMax,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-        );
-      }
-
-      // Prefer ensuring Add is visible if its row is built.
       final addCtx = _listAddKey.currentContext;
       if (addCtx != null) {
         await Scrollable.ensureVisible(
           addCtx,
-          duration: const Duration(milliseconds: 200),
+          duration: const Duration(milliseconds: 220),
           curve: Curves.easeOut,
-          alignment: 1.0,
+          alignment: 0.85,
         );
+        if (!mounted) return;
+        _syncListPageIndex();
+        return;
       }
-      return;
+
+      await Future<void>.delayed(const Duration(milliseconds: 50));
     }
   }
 
@@ -901,6 +925,12 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     return PopScope(
         canPop: false,
         onPopInvoked: (didPop) {
+          if (didPop) return;
+          // Same as AppBar back: exit grid selection first, don't discard.
+          if (_isSelectionMode) {
+            _exitSelectionMode();
+            return;
+          }
           showGoogleAlertDialogue(
               context: context,
               title: 'Discard document?',
@@ -909,9 +939,6 @@ class _EditImagePreviewState extends State<EditImagePreview> {
               onCancelText: 'keep editing',
               onOk: () {
                 cameraProvider.clearImageList();
-                setState(() {
-                  didPop = true;
-                });
                 Navigator.pushAndRemoveUntil(context, MaterialPageRoute(
                   builder: (context) {
                     return const BottomBar();
@@ -1948,6 +1975,9 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     final images = cameraProvider.imageList;
     final pageCount = images.length;
     _ensurePageKeys(pageCount);
+    // Enough to scroll a short last page up for 2/2, without half-screen void.
+    final listH = MediaQuery.sizeOf(context).height;
+    final bottomSlack = (listH * 0.28).clamp(96.0, 220.0);
     // Non-builder ListView so maxScrollExtent is real (builder underestimates
     // variable-height pages, so auto-scroll after add never reached Add).
     return NotificationListener<ScrollNotification>(
@@ -1960,9 +1990,7 @@ class _EditImagePreviewState extends State<EditImagePreview> {
       },
       child: ListView(
         controller: _scrollController,
-        // Extra bottom inset so last page can scroll up to the current-page
-        // anchor (Add alone was not enough for n/n).
-        padding: const EdgeInsets.fromLTRB(0, 15, 0, 96),
+        padding: const EdgeInsets.fromLTRB(0, 15, 0, 24),
         children: [
           for (var index = 0; index < pageCount; index++)
             Padding(
@@ -1997,10 +2025,9 @@ class _EditImagePreviewState extends State<EditImagePreview> {
                 ),
               ),
             ),
-          // Last page → Add; keep space under Add so last page can become n/n.
           Padding(
             key: _listAddKey,
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 48),
+            padding: EdgeInsets.fromLTRB(16, 16, 16, bottomSlack),
             child: _DashedAddButton(
               label: translation(context).add,
               enabled: !_addingPages,

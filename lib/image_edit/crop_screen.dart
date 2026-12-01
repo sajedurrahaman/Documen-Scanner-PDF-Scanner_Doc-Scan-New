@@ -10,11 +10,63 @@ import 'package:doc_scanner/image_edit/widget/full_screen_saving_overlay.dart';
 import 'package:doc_scanner/image_edit/widget/image_edit_unavailable.dart';
 import 'package:doc_scanner/utils/app_color.dart';
 import 'package:doc_scanner/utils/image_bytes_helper.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
+import 'package:image_editor/image_editor.dart';
 import 'package:provider/provider.dart';
 
 import '../localaization/language_constant.dart';
+
+class _RotateArgs {
+  const _RotateArgs(this.bytes, this.angle);
+
+  final Uint8List bytes;
+  final int angle;
+}
+
+/// Isolate entry: decode → rotate → JPEG (main-thread fallback only).
+Uint8List? _rotateImageInBackground(_RotateArgs args) {
+  final decoded = decodeAnyImage(args.bytes);
+  if (decoded == null) return null;
+  final rotated = img.copyRotate(decoded, angle: args.angle);
+  return Uint8List.fromList(img.encodeJpg(rotated, quality: 92));
+}
+
+class _CropBakeArgs {
+  const _CropBakeArgs({
+    required this.bytes,
+    required this.left,
+    required this.top,
+    required this.right,
+    required this.bottom,
+  });
+
+  final Uint8List bytes;
+  final double left;
+  final double top;
+  final double right;
+  final double bottom;
+}
+
+Uint8List? _cropImageInBackground(_CropBakeArgs args) {
+  final decoded = decodeAnyImage(args.bytes);
+  if (decoded == null) return ensureJpegBytes(args.bytes);
+  final w = decoded.width.toDouble();
+  final h = decoded.height.toDouble();
+  final left = (args.left * w).round().clamp(0, decoded.width - 1);
+  final top = (args.top * h).round().clamp(0, decoded.height - 1);
+  final right = (args.right * w).round().clamp(left + 1, decoded.width);
+  final bottom = (args.bottom * h).round().clamp(top + 1, decoded.height);
+  final cropped = img.copyCrop(
+    decoded,
+    x: left,
+    y: top,
+    width: right - left,
+    height: bottom - top,
+  );
+  return Uint8List.fromList(img.encodeJpg(cropped, quality: 92));
+}
 
 /// Normalized crop rect (0–1), same model as PDF_Converter-New.
 class CropRectNorm {
@@ -136,8 +188,11 @@ class _CropScreenState extends State<CropScreen> {
   late int _pageIndex;
 
   bool _saving = false;
+  bool _rotating = false;
   bool _dragStarted = false;
   bool _pageAnimating = false;
+
+  bool get _busy => _saving || _rotating;
 
   /// True when crop covers the full image (All option).
   bool get _isFullSelect =>
@@ -227,7 +282,7 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   void _undo() {
-    if (_undoStack.isEmpty || _saving) return;
+    if (_undoStack.isEmpty || _busy) return;
     setState(() {
       _redoStack.add(_snapshot());
       final snap = _undoStack.removeLast();
@@ -244,7 +299,7 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   void _redo() {
-    if (_redoStack.isEmpty || _saving) return;
+    if (_redoStack.isEmpty || _busy) return;
     setState(() {
       _undoStack.add(_snapshot());
       final snap = _redoStack.removeLast();
@@ -261,29 +316,42 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<Uint8List?> _rotateBytes(Uint8List bytes, int angle) async {
-    final decoded = decodeAnyImage(bytes);
-    if (decoded == null) return null;
-    final rotated = img.copyRotate(decoded, angle: angle);
-    return Uint8List.fromList(img.encodeJpg(rotated, quality: 92));
+    // Prefer native editor (off UI thread) — dart `image` rotate was skipping
+    // ~300 frames on large scan JPEGs.
+    try {
+      final option = ImageEditorOption()..addOption(RotateOption(angle));
+      final native = await ImageEditor.editImage(
+        image: bytes,
+        imageEditorOption: option,
+      );
+      if (native != null && native.isNotEmpty) return native;
+    } catch (_) {}
+    return compute(_rotateImageInBackground, _RotateArgs(bytes, angle));
   }
 
   Future<void> _rotate(int angle) async {
-    if (_saving || _pages.isEmpty) return;
+    if (_busy || _pages.isEmpty) return;
     _pushHistory();
-    final rotated = await _rotateBytes(_current.bytes, angle);
-    if (!mounted || rotated == null) return;
-    setState(() {
-      _current.bytes = rotated;
-      _current.dirty = true;
-      // Keep auto/manual crop mode after rotate.
-      _current.crop =
-          _current.autoCrop ? CropRectNorm.auto : CropRectNorm.full;
-    });
+    setState(() => _rotating = true);
+    await WidgetsBinding.instance.endOfFrame;
+    try {
+      final rotated = await _rotateBytes(_current.bytes, angle);
+      if (!mounted || rotated == null) return;
+      setState(() {
+        _current.bytes = rotated;
+        _current.dirty = true;
+        // Keep auto/manual crop mode after rotate.
+        _current.crop =
+            _current.autoCrop ? CropRectNorm.auto : CropRectNorm.full;
+      });
+    } finally {
+      if (mounted) setState(() => _rotating = false);
+    }
   }
 
   /// Auto Crop = inset document crop window.
   void _selectAutoCrop() {
-    if (_saving || _pages.isEmpty) return;
+    if (_busy || _pages.isEmpty) return;
     if (_current.autoCrop && !_isFullSelect) return;
     _pushHistory();
     setState(() {
@@ -295,7 +363,7 @@ class _CropScreenState extends State<CropScreen> {
 
   /// All = full image select (e.g. 800×888 → entire 800×888).
   void _selectFullDocument() {
-    if (_saving || _pages.isEmpty) return;
+    if (_busy || _pages.isEmpty) return;
     if (_isFullSelect) return;
     _pushHistory();
     setState(() {
@@ -306,26 +374,20 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<Uint8List?> _cropBytes(Uint8List src, CropRectNorm crop) async {
-    final decoded = decodeAnyImage(src);
-    if (decoded == null) return ensureJpegBytes(src);
-    final w = decoded.width.toDouble();
-    final h = decoded.height.toDouble();
-    final left = (crop.left * w).round().clamp(0, decoded.width - 1);
-    final top = (crop.top * h).round().clamp(0, decoded.height - 1);
-    final right = (crop.right * w).round().clamp(left + 1, decoded.width);
-    final bottom = (crop.bottom * h).round().clamp(top + 1, decoded.height);
-    final cropped = img.copyCrop(
-      decoded,
-      x: left,
-      y: top,
-      width: right - left,
-      height: bottom - top,
+    return compute(
+      _cropImageInBackground,
+      _CropBakeArgs(
+        bytes: src,
+        left: crop.left,
+        top: crop.top,
+        right: crop.right,
+        bottom: crop.bottom,
+      ),
     );
-    return Uint8List.fromList(img.encodeJpg(cropped, quality: 92));
   }
 
   Future<void> _onDone() async {
-    if (_saving || _pages.isEmpty) return;
+    if (_busy || _pages.isEmpty) return;
     setState(() => _saving = true);
     await WidgetsBinding.instance.endOfFrame;
     try {
@@ -394,7 +456,7 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<void> _goToPage(int index) async {
-    if (_pageAnimating || _dragStarted || _saving) return;
+    if (_pageAnimating || _dragStarted || _busy) return;
     if (index < 0 || index >= _pages.length || index == _pageIndex) return;
     _pageAnimating = true;
     try {
@@ -423,7 +485,7 @@ class _CropScreenState extends State<CropScreen> {
         backgroundColor: const Color(0xff1E1F20),
         centerTitle: true,
         leading: IconButton(
-          onPressed: _saving ? null : () => Navigator.pop(context),
+          onPressed: _busy ? null : () => Navigator.pop(context),
           icon: const Icon(Icons.arrow_back, color: Colors.white),
         ),
         title: const Text(
@@ -436,7 +498,7 @@ class _CropScreenState extends State<CropScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: _saving ? null : _onDone,
+            onPressed: _busy ? null : _onDone,
             child: Text(
               translation(context).done,
               style: const TextStyle(
@@ -624,7 +686,7 @@ class _CropScreenState extends State<CropScreen> {
         ],
       ),
         ),
-        if (_saving) const FullScreenSavingOverlay(),
+        if (_busy) const FullScreenSavingOverlay(),
       ],
     );
   }
@@ -639,7 +701,7 @@ class _CropScreenState extends State<CropScreen> {
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
-        onTap: enabled && !_saving ? onTap : null,
+        onTap: enabled && !_busy ? onTap : null,
         child: SizedBox(
           width: 28,
           height: 28,
@@ -664,7 +726,7 @@ class _CropScreenState extends State<CropScreen> {
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
-        onTap: enabled && !_saving ? onTap : null,
+        onTap: enabled && !_busy ? onTap : null,
         child: Tooltip(
           message: tooltip,
           child: SizedBox(
@@ -685,7 +747,7 @@ class _CropScreenState extends State<CropScreen> {
   }) {
     final color = selected ? AppColor.primaryColor : Colors.white70;
     return InkWell(
-      onTap: _saving ? null : onTap,
+      onTap: _busy ? null : onTap,
       borderRadius: BorderRadius.circular(8),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -749,18 +811,21 @@ class DocumentCropViewport extends StatefulWidget {
 }
 
 class _DocumentCropViewportState extends State<DocumentCropViewport> {
-  static const _handleHit = 30.0;
-  static const _handleVisual = 16.0;
+  static const _handleHit = 44.0;
+  static const _handleVisual = 18.0;
   static const _edgePad = 20.0; // keeps full-bleed handles visible
   static const _cropColor = AppColor.primaryColor;
 
   _CropHandle? _activeHandle;
   CropRectNorm? _startCrop;
+  CropRectNorm? _liveCrop;
   Offset? _startLocal;
   bool _pageSwipe = false;
   double _pageSwipeDx = 0;
   Future<Size>? _sizeFuture;
   Uint8List? _sizedBytes;
+
+  CropRectNorm get _displayCrop => _liveCrop ?? widget.crop;
 
   @override
   void initState() {
@@ -793,6 +858,7 @@ class _DocumentCropViewportState extends State<DocumentCropViewport> {
     );
   }
 
+  /// Only the 8 edge/corner handles — box drag-move is intentionally off.
   _CropHandle? _hitTest(Offset local, Rect cropRect) {
     Offset center(_CropHandle h) {
       switch (h) {
@@ -831,59 +897,38 @@ class _DocumentCropViewportState extends State<DocumentCropViewport> {
     for (final h in handles) {
       if ((local - center(h)).distance <= _handleHit / 2) return h;
     }
-    if (cropRect.contains(local)) return _CropHandle.move;
     return null;
   }
 
   void _onPanStart(DragStartDetails d, Size size) {
-    final cropRect = _cropToLocal(widget.crop, size);
+    final cropRect = _cropToLocal(_displayCrop, size);
     final handle = _hitTest(d.localPosition, cropRect);
     _startLocal = d.localPosition;
     _pageSwipeDx = 0;
-    // Only the 8 edge/corner dots resize the crop. Everything else can
-    // become a page swipe (including inside the crop / full-select).
-    final isResizeHandle =
-        handle != null && handle != _CropHandle.move;
-    if (isResizeHandle) {
+    // Resize via handles only. Inside crop / shade = page swipe (no box move).
+    if (handle != null) {
       widget.onDragStart();
       _activeHandle = handle;
-      _startCrop = widget.crop;
+      _startCrop = _displayCrop;
+      _liveCrop = _displayCrop;
       _pageSwipe = false;
       return;
     }
-    // Inside crop (move) or dimmed area — start as undecided page-swipe;
-    // if movement is mostly vertical/small we can still move crop later.
-    _activeHandle = handle == _CropHandle.move ? _CropHandle.move : null;
-    _startCrop = handle == _CropHandle.move ? widget.crop : null;
-    _pageSwipe = handle != _CropHandle.move;
-    if (handle == _CropHandle.move) {
-      // Tentative move; may convert to page-swipe if mostly horizontal.
-      widget.onDragStart();
-    }
+    _activeHandle = null;
+    _startCrop = null;
+    _liveCrop = null;
+    _pageSwipe = true;
   }
 
   void _onPanUpdate(DragUpdateDetails d, Size size) {
-    // Convert tentative crop-move into page swipe when gesture is horizontal.
-    if (_activeHandle == _CropHandle.move &&
-        _startLocal != null &&
-        !_pageSwipe) {
-      final totalDx = d.localPosition.dx - _startLocal!.dx;
-      final totalDy = d.localPosition.dy - _startLocal!.dy;
-      if (totalDx.abs() > 18 && totalDx.abs() > totalDy.abs() * 1.35) {
-        widget.onDragEnd();
-        _activeHandle = null;
-        _startCrop = null;
-        _pageSwipe = true;
-        _pageSwipeDx = totalDx;
-        return;
-      }
-    }
-
     if (_pageSwipe) {
       _pageSwipeDx += d.delta.dx;
       return;
     }
-    if (_activeHandle == null || _startCrop == null || _startLocal == null) {
+    if (_activeHandle == null ||
+        _activeHandle == _CropHandle.move ||
+        _startCrop == null ||
+        _startLocal == null) {
       return;
     }
     final dx = (d.localPosition.dx - _startLocal!.dx) / size.width;
@@ -908,30 +953,10 @@ class _DocumentCropViewportState extends State<DocumentCropViewport> {
       case _CropHandle.bottomRight:
         c = c.copyWith(right: c.right + dx, bottom: c.bottom + dy);
       case _CropHandle.move:
-        var nl = c.left + dx;
-        var nt = c.top + dy;
-        var nr = c.right + dx;
-        var nb = c.bottom + dy;
-        if (nl < 0) {
-          nr -= nl;
-          nl = 0;
-        }
-        if (nt < 0) {
-          nb -= nt;
-          nt = 0;
-        }
-        if (nr > 1) {
-          nl -= (nr - 1);
-          nr = 1;
-        }
-        if (nb > 1) {
-          nt -= (nb - 1);
-          nb = 1;
-        }
-        c = CropRectNorm(left: nl, top: nt, right: nr, bottom: nb);
+        return;
     }
 
-    widget.onCropChanged(c.clamp());
+    setState(() => _liveCrop = c.clamp());
   }
 
   void _onPanEnd(DragEndDetails _) {
@@ -942,14 +967,21 @@ class _DocumentCropViewportState extends State<DocumentCropViewport> {
       } else if (_pageSwipeDx >= threshold) {
         widget.onSwipePage?.call(1);
       }
-    } else if (_activeHandle != null) {
+    } else if (_activeHandle != null && _activeHandle != _CropHandle.move) {
+      final committed = _liveCrop ?? _startCrop;
+      if (committed != null) {
+        widget.onCropChanged(committed);
+      }
       widget.onDragEnd();
     }
-    _activeHandle = null;
-    _startCrop = null;
-    _startLocal = null;
-    _pageSwipe = false;
-    _pageSwipeDx = 0;
+    setState(() {
+      _activeHandle = null;
+      _startCrop = null;
+      _liveCrop = null;
+      _startLocal = null;
+      _pageSwipe = false;
+      _pageSwipeDx = 0;
+    });
   }
 
   @override
@@ -974,7 +1006,7 @@ class _DocumentCropViewportState extends State<DocumentCropViewport> {
             final dispW = imgSize.width * scale;
             final dispH = imgSize.height * scale;
             final size = Size(dispW, dispH);
-            final cropRect = _cropToLocal(widget.crop, size);
+            final cropRect = _cropToLocal(_displayCrop, size);
 
             return Center(
               child: Padding(
