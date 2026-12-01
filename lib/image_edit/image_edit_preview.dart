@@ -963,6 +963,12 @@ class _EditImagePreviewState extends State<EditImagePreview> {
     return PopScope(
         canPop: false,
         onPopInvoked: (didPop) {
+          if (didPop) return;
+          // Same as AppBar back: exit grid selection first, don't discard.
+          if (_isSelectionMode) {
+            _exitSelectionMode();
+            return;
+          }
           showGoogleAlertDialogue(
               context: context,
               title: 'Discard document?',
@@ -971,9 +977,6 @@ class _EditImagePreviewState extends State<EditImagePreview> {
               onCancelText: 'keep editing',
               onOk: () {
                 cameraProvider.clearImageList();
-                setState(() {
-                  didPop = true;
-                });
                 Navigator.pushAndRemoveUntil(context, MaterialPageRoute(
                   builder: (context) {
                     return const BottomBar();
